@@ -1,0 +1,102 @@
+name: KBox Android ARM64 Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  android-arm64:
+    name: Build KBox for Android ARM64
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout KBox
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git make clang llvm lld \
+            flex bison bc \
+            libelf-dev libssl-dev \
+            python3 python3-pip \
+            cpio rsync wget curl \
+            file
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v3
+        with:
+          ndk-version: 27.2.12479018
+
+      - name: Configure Android toolchain
+        run: |
+          echo "NDK=$ANDROID_NDK_HOME" >> $GITHUB_ENV
+          echo "TOOLCHAIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64" >> $GITHUB_ENV
+
+      - name: Set compiler environment
+        run: |
+          echo "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+          echo "CC=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" >> $GITHUB_ENV
+          echo "AR=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> $GITHUB_ENV
+          echo "RANLIB=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib" >> $GITHUB_ENV
+          echo "STRIP=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" >> $GITHUB_ENV
+
+      - name: Verify Android compiler
+        run: |
+          "$CC" --version
+          "$CC" -dumpmachine
+
+      - name: Configure KBox
+        run: |
+          make defconfig
+
+          sed -i \
+            's/^CONFIG_HAS_WEB=y/# CONFIG_HAS_WEB is not set/' \
+            .config
+
+          grep -E 'CONFIG_HAS_WEB|CONFIG_HAS_SLIRP' .config || true
+
+      - name: Fetch minislirp
+        run: |
+          make fetch-minislirp
+
+      - name: Build LKL and KBox
+        run: |
+          make clean
+
+          make V=1 \
+            BUILD=release \
+            ARCH=aarch64 \
+            FORCE_LKL_BUILD=1 \
+            CC="$CC" \
+            AR="$AR" \
+            RANLIB="$RANLIB" \
+            STRIP="$STRIP" \
+            HOSTCC=cc \
+            -j2
+
+      - name: Verify binary
+        run: |
+          file kbox
+          llvm-readelf -h kbox
+          llvm-readelf -l kbox
+
+      - name: Upload KBox
+        uses: actions/upload-artifact@v4
+        with:
+          name: kbox-android-arm64
+          path: |
+            kbox
+            lkl-aarch64/liblkl.a
+            lkl-aarch64/BUILD_INFO
+          if-no-files-found: warn
+          
