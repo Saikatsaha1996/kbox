@@ -1,115 +1,243 @@
 
-name: KBox Android ARM64 Build
+name: Build KBox for Android ARM64
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches:
+      - main
+  workflow_call:
 
 permissions:
   contents: read
 
-jobs:
-  android-arm64:
-    name: Build KBox for Android ARM64
-    runs-on: ubuntu-24.04
+env:
+  ANDROID_NDK_VERSION: 27.2.12479018
+  ANDROID_API: 24
+  ARCH: aarch64
 
-    env:
-      ANDROID_NDK_VERSION: "27.2.12479018"
-      ANDROID_API: "24"
+jobs:
+  build:
+    name: Build KBox (Android ARM64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
 
     steps:
-      - name: Checkout KBox
+      # --------------------------------------------------
+      # Checkout
+      # --------------------------------------------------
+      - name: Checkout source
         uses: actions/checkout@v4
         with:
           submodules: false
           persist-credentials: false
+          fetch-depth: 1
 
-      - name: Remove broken submodule metadata
+      # Fix broken submodule metadata in this repository.
+      # KBox fetches minislirp itself using fetch-minislirp.sh.
+      - name: Fix submodule metadata
         run: |
-          git config --local --remove-section submodule.externals/minislirp || true
-          rm -f .git/modules/externals/minislirp/config
+          cat > .gitmodules <<'EOF'
+          [submodule "externals/minislirp"]
+              path = externals/minislirp
+              url = https://github.com/sysprog21/minislirp
+          EOF
 
-      - name: Install dependencies
+          git config --local \
+            submodule.externals/minislirp.url \
+            https://github.com/sysprog21/minislirp
+
+      # --------------------------------------------------
+      # Dependencies
+      # --------------------------------------------------
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            git make clang llvm lld \
-            flex bison bc \
-            libelf-dev libssl-dev \
-            python3 python3-pip \
-            cpio rsync wget curl \
-            file pkg-config
+            build-essential \
+            bc \
+            bison \
+            flex \
+            git \
+            curl \
+            wget \
+            zip \
+            unzip \
+            python3 \
+            python3-pip \
+            python3-setuptools \
+            libelf-dev \
+            libssl-dev \
+            libncurses-dev \
+            dwarves \
+            rsync \
+            cpio \
+            file \
+            pkg-config
 
-      - name: Locate Android NDK
+      # --------------------------------------------------
+      # Android NDK
+      # --------------------------------------------------
+      - name: Install Android NDK
         run: |
-          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
-          NDK="$SDK/ndk/$ANDROID_NDK_VERSION"
-
-          if [ ! -d "$NDK" ]; then
-            echo "NDK not found: $NDK"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "sdkmanager not found: $SDKMANAGER"
+            find "$ANDROID_HOME" -name sdkmanager -type f
             exit 1
           fi
 
-          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          yes | "$SDKMANAGER" --licenses || true
 
-          echo "$TOOLCHAIN/bin" >> "$GITHUB_PATH"
-          echo "CC=$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang" >> "$GITHUB_ENV"
-          echo "AR=$TOOLCHAIN/bin/llvm-ar" >> "$GITHUB_ENV"
-          echo "RANLIB=$TOOLCHAIN/bin/llvm-ranlib" >> "$GITHUB_ENV"
-          echo "STRIP=$TOOLCHAIN/bin/llvm-strip" >> "$GITHUB_ENV"
+          "$SDKMANAGER" --install \
+            "ndk;${ANDROID_NDK_VERSION}"
+
+      - name: Configure Android toolchain
+        run: |
+          NDK="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          test -x "$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang"
+
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+
+          echo "CC=$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang" >> "$GITHUB_ENV"
+          echo "CXX=$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang++" >> "$GITHUB_ENV"
+          echo "AR=$TOOLCHAIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB=$TOOLCHAIN/llvm-ranlib" >> "$GITHUB_ENV"
+          echo "STRIP=$TOOLCHAIN/llvm-strip" >> "$GITHUB_ENV"
+          echo "NM=$TOOLCHAIN/llvm-nm" >> "$GITHUB_ENV"
+          echo "LD=$TOOLCHAIN/ld.lld" >> "$GITHUB_ENV"
+          echo "HOSTCC=gcc" >> "$GITHUB_ENV"
 
       - name: Verify toolchain
         run: |
           "$CC" --version
           "$CC" -dumpmachine
-          "$CC" -print-sysroot
+          "$AR" --version
 
-      - name: Check minislirp
-        run: |
-          test -d externals/minislirp
-          find externals/minislirp -maxdepth 2 -type f | head -40
-
+      # --------------------------------------------------
+      # Configure KBox
+      # --------------------------------------------------
       - name: Configure KBox
         run: |
           make defconfig
 
-          if grep -q '^CONFIG_HAS_WEB=y' .config; then
-            sed -i \
-              's/^CONFIG_HAS_WEB=y/# CONFIG_HAS_WEB is not set/' \
-              .config
+          # Release build
+          sed -i \
+            's/^CONFIG_BUILD_DEBUG=y/# CONFIG_BUILD_DEBUG is not set/' \
+            .config
+
+          if grep -q '^CONFIG_BUILD_RELEASE=y' .config; then
+            :
+          else
+            echo 'CONFIG_BUILD_RELEASE=y' >> .config
           fi
 
-          grep -E 'CONFIG_HAS_WEB|CONFIG_HAS_SLIRP' .config || true
+          echo "----- KBox configuration -----"
+          cat .config
 
-      - name: Build KBox and LKL
+      # --------------------------------------------------
+      # Build LKL from source
+      # --------------------------------------------------
+      - name: Build LKL for Android ARM64
+        env:
+          LLVM: "1"
+        run: |
+          chmod +x scripts/build-lkl.sh
+
+          # Pass the Android NDK toolchain to the LKL build.
+          # The upstream script otherwise invokes make without
+          # explicitly forwarding these compiler variables.
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("scripts/build-lkl.sh")
+          s = p.read_text()
+
+          old1 = 'make -C "${LKL_SRC}" ARCH=lkl -j"${NPROC}"'
+          new1 = '''make -C "${LKL_SRC}" ARCH=lkl \\
+              CC="${CC:-cc}" AR="${AR:-ar}" LD="${LD:-ld}" \\
+              NM="${NM:-nm}" STRIP="${STRIP:-strip}" \\
+              HOSTCC="${HOSTCC:-cc}" LLVM=1 -j"${NPROC}"'''
+
+          old2 = 'make -C "${LKL_SRC}/tools/lkl" -j"${NPROC}"'
+          new2 = '''make -C "${LKL_SRC}/tools/lkl" \\
+              CC="${CC:-cc}" AR="${AR:-ar}" \\
+              LD="${LD:-ld}" HOSTCC="${HOSTCC:-cc}" \\
+              LLVM=1 -j"${NPROC}"'''
+
+          if old1 not in s or old2 not in s:
+              raise SystemExit("Could not find expected LKL build commands")
+
+          s = s.replace(old1, new1).replace(old2, new2)
+          p.write_text(s)
+          PY
+
+          FORCE_LKL_BUILD=1 \
+          CC="$CC" \
+          AR="$AR" \
+          LD="$LD" \
+          NM="$NM" \
+          STRIP="$STRIP" \
+          HOSTCC="$HOSTCC" \
+          LLVM=1 \
+          ./scripts/build-lkl.sh aarch64
+
+      # --------------------------------------------------
+      # Build KBox
+      # --------------------------------------------------
+      - name: Build KBox
         run: |
           make clean
 
-          make V=1 \
+          make -j"$(nproc)" \
             BUILD=release \
             ARCH=aarch64 \
-            FORCE_LKL_BUILD=1 \
             CC="$CC" \
             AR="$AR" \
             RANLIB="$RANLIB" \
             STRIP="$STRIP" \
-            HOSTCC=cc \
-            -j2
+            LKL_DIR=lkl-aarch64 \
+            V=1
 
+      # --------------------------------------------------
+      # Verify
+      # --------------------------------------------------
       - name: Verify binary
         run: |
-          file kbox
-          llvm-readelf -h kbox
-          llvm-readelf -l kbox
+          file ./kbox
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
+            -h ./kbox
 
-      - name: Upload artifacts
-        if: success()
+          echo "----- LKL library -----"
+          file lkl-aarch64/liblkl.a
+
+          echo "----- Output files -----"
+          ls -lh kbox lkl-aarch64/liblkl.a
+
+      # --------------------------------------------------
+      # Package
+      # --------------------------------------------------
+      - name: Package Android ARM64 build
+        run: |
+          mkdir -p output
+
+          cp kbox output/
+          cp lkl-aarch64/liblkl.a output/
+          cp -r lkl-aarch64 output/
+
+          tar -czf kbox-android-arm64.tar.gz -C output .
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: kbox-android-arm64
           path: |
+            kbox-android-arm64.tar.gz
             kbox
             lkl-aarch64/liblkl.a
           if-no-files-found: error
+          retention-days: 14
