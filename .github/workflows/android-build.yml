@@ -11,18 +11,25 @@ permissions:
 
 jobs:
   android-arm64:
-    name: Android ARM64 Build
+    name: Build KBox for Android ARM64
     runs-on: ubuntu-24.04
 
+    env:
+      ANDROID_NDK_VERSION: "27.2.12479018"
+      ANDROID_API: "24"
+
     steps:
-      # 1. Checkout without broken submodules
       - name: Checkout KBox
         uses: actions/checkout@v4
         with:
           submodules: false
-          fetch-depth: 1
+          persist-credentials: false
 
-      # 2. Install dependencies
+      - name: Remove broken submodule metadata
+        run: |
+          git config --local --remove-section submodule.externals/minislirp || true
+          rm -f .git/modules/externals/minislirp/config
+
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -34,44 +41,36 @@ jobs:
             cpio rsync wget curl \
             file pkg-config
 
-      # 3. Setup Android NDK
-      - name: Setup Android NDK
-        uses: android-actions/setup-android@v3
-        with:
-          ndk-version: 27.2.12479018
-
-      # 4. Configure toolchain
-      - name: Configure Android toolchain
+      - name: Locate Android NDK
         run: |
-          NDK="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
 
-          echo "$NDK" >> "$GITHUB_PATH"
+          NDK="$SDK/ndk/$ANDROID_NDK_VERSION"
 
-          echo "CC=$NDK/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
-          echo "AR=$NDK/llvm-ar" >> "$GITHUB_ENV"
-          echo "RANLIB=$NDK/llvm-ranlib" >> "$GITHUB_ENV"
-          echo "STRIP=$NDK/llvm-strip" >> "$GITHUB_ENV"
-
-      # 5. Verify source tree
-      - name: Check source tree
-        run: |
-          echo "Checking minislirp..."
-
-          if [ ! -d externals/minislirp ]; then
-            echo "ERROR: externals/minislirp missing"
+          if [ ! -d "$NDK" ]; then
+            echo "NDK not found: $NDK"
             exit 1
           fi
 
-          if [ ! -f externals/minislirp/Makefile ] &&
-             [ ! -f externals/minislirp/meson.build ]; then
-            echo "ERROR: minislirp build files missing"
-            find externals/minislirp -maxdepth 2 -type f | head -50
-            exit 1
-          fi
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
 
-          echo "minislirp source found"
+          echo "$TOOLCHAIN/bin" >> "$GITHUB_PATH"
+          echo "CC=$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang" >> "$GITHUB_ENV"
+          echo "AR=$TOOLCHAIN/bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB=$TOOLCHAIN/bin/llvm-ranlib" >> "$GITHUB_ENV"
+          echo "STRIP=$TOOLCHAIN/bin/llvm-strip" >> "$GITHUB_ENV"
 
-      # 6. Configure KBox
+      - name: Verify toolchain
+        run: |
+          "$CC" --version
+          "$CC" -dumpmachine
+          "$CC" -print-sysroot
+
+      - name: Check minislirp
+        run: |
+          test -d externals/minislirp
+          find externals/minislirp -maxdepth 2 -type f | head -40
+
       - name: Configure KBox
         run: |
           make defconfig
@@ -82,16 +81,9 @@ jobs:
               .config
           fi
 
-          cat .config
+          grep -E 'CONFIG_HAS_WEB|CONFIG_HAS_SLIRP' .config || true
 
-      # 7. Verify compiler
-      - name: Verify compiler
-        run: |
-          "$CC" --version
-          "$CC" -dumpmachine
-
-      # 8. Build KBox and LKL
-      - name: Build KBox
+      - name: Build KBox and LKL
         run: |
           make clean
 
@@ -106,15 +98,14 @@ jobs:
             HOSTCC=cc \
             -j2
 
-      # 9. Verify binary
-      - name: Verify Android binary
+      - name: Verify binary
         run: |
           file kbox
           llvm-readelf -h kbox
           llvm-readelf -l kbox
 
-      # 10. Upload artifacts
-      - name: Upload KBox
+      - name: Upload artifacts
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: kbox-android-arm64
