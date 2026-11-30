@@ -32,40 +32,8 @@ jobs:
       # Checkout
       # --------------------------------------------------
 
-
-- name: Install Android NDK
-  shell: bash
-  run: |
-    set -e
-
-    SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-
-    if [ ! -x "$SDKMANAGER" ]; then
-      SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
-    fi
-
-    echo "Using sdkmanager: $SDKMANAGER"
-
-    yes | "$SDKMANAGER" --licenses || true
-
-    "$SDKMANAGER" --install "ndk;27.2.12479018"
-
-    NDK="$ANDROID_HOME/ndk/27.2.12479018"
-    TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-
-    test -x "$TOOLCHAIN/clang"
-
-    echo "$TOOLCHAIN" >> "$GITHUB_PATH"
-    echo "NDK=$NDK" >> "$GITHUB_ENV"
-    echo "TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
-
-- name: Verify Android NDK
-  shell: bash
-  run: |
-    clang --version
-    aarch64-linux-android28-clang --version
-    llvm-ar --version
-
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
           submodules: false
           persist-credentials: false
@@ -75,7 +43,10 @@ jobs:
       # --------------------------------------------------
 
       - name: Install build dependencies
+        shell: bash
         run: |
+          set -euo pipefail
+
           sudo apt-get update
 
           sudo apt-get install -y \
@@ -107,42 +78,70 @@ jobs:
       # Android SDK / NDK
       # --------------------------------------------------
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android NDK
+        shell: bash
         run: |
-          sdkmanager --install "ndk;${ANDROID_NDK_VERSION}"
+          set -euo pipefail
 
-          NDK="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}"
+          echo "ANDROID_HOME=$ANDROID_HOME"
 
-          if [ ! -d "$NDK" ]; then
-            echo "Android NDK installation failed"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
+              -type f -name sdkmanager -print -quit)"
+          fi
+
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found"
             exit 1
           fi
 
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" \
+            --licenses
+
+          "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" \
+            --install "ndk;${ANDROID_NDK_VERSION}"
+
+          NDK="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}"
           TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          if [ ! -x "$TOOLCHAIN/clang" ]; then
+            echo "::error::NDK Clang not found"
+            exit 1
+          fi
 
           echo "$TOOLCHAIN" >> "$GITHUB_PATH"
 
           echo "NDK=$NDK" >> "$GITHUB_ENV"
           echo "TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
 
-      - name: Verify Android toolchain
+      - name: Verify Android NDK
+        shell: bash
         run: |
-          clang --version
+          set -euo pipefail
 
-          aarch64-linux-android${ANDROID_API}-clang --version
+          "$TOOLCHAIN/clang" --version
 
-          llvm-ar --version
-          llvm-nm --version
+          "$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang" \
+            --version
+
+          "$TOOLCHAIN/llvm-ar" --version
+          "$TOOLCHAIN/llvm-nm" --version
 
       # --------------------------------------------------
       # Prepare LKL source
       # --------------------------------------------------
 
       - name: Clone LKL source
+        shell: bash
         run: |
+          set -euo pipefail
+
           mkdir -p build
 
           git clone \
@@ -155,8 +154,16 @@ jobs:
       # --------------------------------------------------
 
       - name: Configure LKL Android target
+        shell: bash
         run: |
+          set -euo pipefail
+
           FILE="$LKL_SRC/scripts/Makefile.clang"
+
+          if [ ! -f "$FILE" ]; then
+            echo "::error::Makefile.clang not found"
+            exit 1
+          fi
 
           if grep -q '^CLANG_TARGET_FLAGS_lkl[[:space:]]*:' "$FILE"; then
             echo "LKL target mapping already exists"
@@ -166,8 +173,7 @@ jobs:
               "$FILE"
           fi
 
-          echo "LKL Clang target configuration:"
-          grep 'CLANG_TARGET_FLAGS_lkl' "$FILE"
+          grep '^CLANG_TARGET_FLAGS_lkl' "$FILE"
 
           grep -q \
             '^CLANG_TARGET_FLAGS_lkl[[:space:]]*:= aarch64-linux-android' \
@@ -178,7 +184,10 @@ jobs:
       # --------------------------------------------------
 
       - name: Configure KBox
+        shell: bash
         run: |
+          set -euo pipefail
+
           make defconfig
 
       # --------------------------------------------------
@@ -193,6 +202,10 @@ jobs:
           CC="$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang"
 
           export CC
+          export AR="$TOOLCHAIN/llvm-ar"
+          export NM="$TOOLCHAIN/llvm-nm"
+          export STRIP="$TOOLCHAIN/llvm-strip"
+
           export CROSS_COMPILE
           export HOSTCC
           export HOSTCXX
@@ -205,7 +218,7 @@ jobs:
             ARCH=aarch64 \
             BUILD=release \
             FORCE_LKL_BUILD=1 \
-            LKL_DIR=lkl-aarch64 \
+            LKL_DIR="$LKL_DIR" \
             -j"$(nproc)"
 
       # --------------------------------------------------
@@ -213,41 +226,50 @@ jobs:
       # --------------------------------------------------
 
       - name: Verify build artifacts
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
 
           test -f kbox
-          test -f lkl-aarch64/liblkl.a
+          test -f "$LKL_DIR/liblkl.a"
 
           echo "KBox binary:"
           file kbox
 
           echo "ELF header:"
-          llvm-readelf -h kbox
+          "$TOOLCHAIN/llvm-readelf" -h kbox
 
           echo "LKL library:"
-          ls -lh lkl-aarch64/liblkl.a
+          ls -lh "$LKL_DIR/liblkl.a"
 
-          echo "Build information:"
-          cat lkl-aarch64/BUILD_INFO
+          if [ -f "$LKL_DIR/BUILD_INFO" ]; then
+            cat "$LKL_DIR/BUILD_INFO"
+          fi
 
       # --------------------------------------------------
       # Package
       # --------------------------------------------------
 
       - name: Package Android ARM64 build
+        shell: bash
         run: |
+          set -euo pipefail
+
           mkdir -p artifacts
 
           cp kbox artifacts/
-          cp lkl-aarch64/liblkl.a artifacts/
-          cp lkl-aarch64/BUILD_INFO artifacts/
+          cp "$LKL_DIR/liblkl.a" artifacts/
 
-          if [ -f lkl-aarch64/sha256sums.txt ]; then
-            cp lkl-aarch64/sha256sums.txt artifacts/
+          if [ -f "$LKL_DIR/BUILD_INFO" ]; then
+            cp "$LKL_DIR/BUILD_INFO" artifacts/
+          fi
+
+          if [ -f "$LKL_DIR/sha256sums.txt" ]; then
+            cp "$LKL_DIR/sha256sums.txt" artifacts/
           fi
 
           cd artifacts
+
           zip -9 -r ../kbox-android-arm64.zip .
 
       # --------------------------------------------------
