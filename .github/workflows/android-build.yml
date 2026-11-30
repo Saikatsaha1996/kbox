@@ -32,8 +32,40 @@ jobs:
       # Checkout
       # --------------------------------------------------
 
-      - name: Checkout KBox
-        uses: actions/checkout@v4
+
+- name: Install Android NDK
+  shell: bash
+  run: |
+    set -e
+
+    SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+    if [ ! -x "$SDKMANAGER" ]; then
+      SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+    fi
+
+    echo "Using sdkmanager: $SDKMANAGER"
+
+    yes | "$SDKMANAGER" --licenses || true
+
+    "$SDKMANAGER" --install "ndk;27.2.12479018"
+
+    NDK="$ANDROID_HOME/ndk/27.2.12479018"
+    TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+    test -x "$TOOLCHAIN/clang"
+
+    echo "$TOOLCHAIN" >> "$GITHUB_PATH"
+    echo "NDK=$NDK" >> "$GITHUB_ENV"
+    echo "TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+
+- name: Verify Android NDK
+  shell: bash
+  run: |
+    clang --version
+    aarch64-linux-android28-clang --version
+    llvm-ar --version
+
         with:
           submodules: false
           persist-credentials: false
