@@ -1,10 +1,9 @@
+
 name: KBox Android ARM64 Build
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
-  pull_request:
     branches: [main]
 
 permissions:
@@ -12,16 +11,19 @@ permissions:
 
 jobs:
   android-arm64:
-    name: Build KBox for Android ARM64
+    name: Android ARM64 Build
     runs-on: ubuntu-24.04
 
     steps:
+      # 1. Checkout without broken submodules
       - name: Checkout KBox
         uses: actions/checkout@v4
         with:
-          submodules: recursive
+          submodules: false
+          fetch-depth: 1
 
-      - name: Install build dependencies
+      # 2. Install dependencies
+      - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -30,46 +32,66 @@ jobs:
             libelf-dev libssl-dev \
             python3 python3-pip \
             cpio rsync wget curl \
-            file
+            file pkg-config
 
+      # 3. Setup Android NDK
       - name: Setup Android NDK
         uses: android-actions/setup-android@v3
         with:
           ndk-version: 27.2.12479018
 
+      # 4. Configure toolchain
       - name: Configure Android toolchain
         run: |
-          echo "NDK=$ANDROID_NDK_HOME" >> $GITHUB_ENV
-          echo "TOOLCHAIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64" >> $GITHUB_ENV
+          NDK="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
-      - name: Set compiler environment
+          echo "$NDK" >> "$GITHUB_PATH"
+
+          echo "CC=$NDK/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR=$NDK/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB=$NDK/llvm-ranlib" >> "$GITHUB_ENV"
+          echo "STRIP=$NDK/llvm-strip" >> "$GITHUB_ENV"
+
+      # 5. Verify source tree
+      - name: Check source tree
         run: |
-          echo "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
-          echo "CC=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" >> $GITHUB_ENV
-          echo "AR=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> $GITHUB_ENV
-          echo "RANLIB=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib" >> $GITHUB_ENV
-          echo "STRIP=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" >> $GITHUB_ENV
+          echo "Checking minislirp..."
 
-      - name: Verify Android compiler
-        run: |
-          "$CC" --version
-          "$CC" -dumpmachine
+          if [ ! -d externals/minislirp ]; then
+            echo "ERROR: externals/minislirp missing"
+            exit 1
+          fi
 
+          if [ ! -f externals/minislirp/Makefile ] &&
+             [ ! -f externals/minislirp/meson.build ]; then
+            echo "ERROR: minislirp build files missing"
+            find externals/minislirp -maxdepth 2 -type f | head -50
+            exit 1
+          fi
+
+          echo "minislirp source found"
+
+      # 6. Configure KBox
       - name: Configure KBox
         run: |
           make defconfig
 
-          sed -i \
-            's/^CONFIG_HAS_WEB=y/# CONFIG_HAS_WEB is not set/' \
-            .config
+          if grep -q '^CONFIG_HAS_WEB=y' .config; then
+            sed -i \
+              's/^CONFIG_HAS_WEB=y/# CONFIG_HAS_WEB is not set/' \
+              .config
+          fi
 
-          grep -E 'CONFIG_HAS_WEB|CONFIG_HAS_SLIRP' .config || true
+          cat .config
 
-      - name: Fetch minislirp
+      # 7. Verify compiler
+      - name: Verify compiler
         run: |
-          make fetch-minislirp
+          "$CC" --version
+          "$CC" -dumpmachine
 
-      - name: Build LKL and KBox
+      # 8. Build KBox and LKL
+      - name: Build KBox
         run: |
           make clean
 
@@ -84,12 +106,14 @@ jobs:
             HOSTCC=cc \
             -j2
 
-      - name: Verify binary
+      # 9. Verify binary
+      - name: Verify Android binary
         run: |
           file kbox
           llvm-readelf -h kbox
           llvm-readelf -l kbox
 
+      # 10. Upload artifacts
       - name: Upload KBox
         uses: actions/upload-artifact@v4
         with:
@@ -97,6 +121,4 @@ jobs:
           path: |
             kbox
             lkl-aarch64/liblkl.a
-            lkl-aarch64/BUILD_INFO
-          if-no-files-found: warn
-          
+          if-no-files-found: error
